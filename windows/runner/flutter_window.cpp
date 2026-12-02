@@ -6,12 +6,18 @@
 #include <mmsystem.h>
 #include <shobjidl.h>
 
+#include <cstdint>
+#include <cstring>
+#include <cwchar>
 #include <optional>
 #include <string>
 #include <vector>
 
 #include "flutter/generated_plugin_registrant.h"
 #include "utils.h"
+
+#define STB_VORBIS_HEADER_ONLY
+#include "stb_vorbis.c"
 
 #pragma warning(disable : 4995)
 
@@ -38,6 +44,158 @@ std::string WideToUtf8(const std::wstring& wide) {
   WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), static_cast<int>(wide.size()),
                       &utf8[0], count, nullptr, nullptr);
   return utf8;
+}
+
+bool HasOggExtension(const std::wstring& path) {
+  if (path.size() < 4) return false;
+  return CompareStringOrdinal(path.c_str() + path.size() - 4, 4, L".ogg", 4,
+                              TRUE) == CSTR_EQUAL;
+}
+
+uint64_t Fnv1a64(const std::wstring& s) {
+  uint64_t hash = 14695981039346656037ULL;
+  for (wchar_t ch : s) {
+    hash ^= static_cast<uint64_t>(ch);
+    hash *= 1099511628211ULL;
+  }
+  return hash;
+}
+
+std::wstring DecodeOggToTempWav(const std::wstring& ogg_path) {
+  wchar_t temp_dir[MAX_PATH] = {0};
+  DWORD temp_len = GetTempPathW(MAX_PATH, temp_dir);
+  if (temp_len == 0 || temp_len >= MAX_PATH) return std::wstring();
+
+  wchar_t hex_buf[32] = {0};
+  swprintf_s(hex_buf, L"auramusic_ogg_%016llx.wav",
+             static_cast<unsigned long long>(Fnv1a64(ogg_path)));
+  std::wstring wav_path = std::wstring(temp_dir) + hex_buf;
+
+  // Reuse already-decoded temp WAV if present and non-empty.
+  WIN32_FILE_ATTRIBUTE_DATA attr = {};
+  if (GetFileAttributesExW(wav_path.c_str(), GetFileExInfoStandard, &attr) &&
+      (attr.nFileSizeHigh > 0 || attr.nFileSizeLow > 44)) {
+    return wav_path;
+  }
+
+  HANDLE in_file = CreateFileW(ogg_path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                               nullptr);
+  if (in_file == INVALID_HANDLE_VALUE) return std::wstring();
+
+  LARGE_INTEGER file_size_li = {};
+  if (!GetFileSizeEx(in_file, &file_size_li) || file_size_li.QuadPart <= 0 ||
+      file_size_li.QuadPart > 256LL * 1024LL * 1024LL) {
+    CloseHandle(in_file);
+    return std::wstring();
+  }
+
+  std::vector<uint8_t> ogg_bytes(static_cast<size_t>(file_size_li.QuadPart));
+  DWORD total_read = 0;
+  while (total_read < ogg_bytes.size()) {
+    DWORD chunk = 0;
+    if (!ReadFile(in_file, ogg_bytes.data() + total_read,
+                  static_cast<DWORD>(ogg_bytes.size() - total_read), &chunk,
+                  nullptr) ||
+        chunk == 0) {
+      break;
+    }
+    total_read += chunk;
+  }
+  CloseHandle(in_file);
+  if (total_read != ogg_bytes.size()) return std::wstring();
+
+  int vorbis_err = 0;
+  stb_vorbis* vorbis = stb_vorbis_open_memory(
+      ogg_bytes.data(), static_cast<int>(ogg_bytes.size()), &vorbis_err,
+      nullptr);
+  if (!vorbis) return std::wstring();
+
+  stb_vorbis_info info = stb_vorbis_get_info(vorbis);
+  if (info.channels <= 0 || info.sample_rate == 0) {
+    stb_vorbis_close(vorbis);
+    return std::wstring();
+  }
+
+  HANDLE out_file = CreateFileW(wav_path.c_str(), GENERIC_WRITE, 0, nullptr,
+                                CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (out_file == INVALID_HANDLE_VALUE) {
+    stb_vorbis_close(vorbis);
+    return std::wstring();
+  }
+
+  uint8_t wav_header[44] = {0};
+  DWORD written = 0;
+  WriteFile(out_file, wav_header, sizeof(wav_header), &written, nullptr);
+
+  const int frames_per_chunk = 4096;
+  std::vector<short> pcm_buf(static_cast<size_t>(frames_per_chunk) *
+                             static_cast<size_t>(info.channels));
+  uint32_t total_data_bytes = 0;
+
+  while (true) {
+    int frames = stb_vorbis_get_samples_short_interleaved(
+        vorbis, info.channels, pcm_buf.data(), static_cast<int>(pcm_buf.size()));
+    if (frames <= 0) break;
+    DWORD bytes_to_write =
+        static_cast<DWORD>(frames * info.channels * sizeof(short));
+    DWORD bytes_written = 0;
+    if (!WriteFile(out_file, pcm_buf.data(), bytes_to_write, &bytes_written,
+                   nullptr) ||
+        bytes_written != bytes_to_write) {
+      CloseHandle(out_file);
+      DeleteFileW(wav_path.c_str());
+      stb_vorbis_close(vorbis);
+      return std::wstring();
+    }
+    total_data_bytes += bytes_written;
+  }
+
+  stb_vorbis_close(vorbis);
+  if (total_data_bytes == 0) {
+    CloseHandle(out_file);
+    DeleteFileW(wav_path.c_str());
+    return std::wstring();
+  }
+
+  const uint16_t channels = static_cast<uint16_t>(info.channels);
+  const uint32_t sample_rate = info.sample_rate;
+  const uint16_t bits_per_sample = 16;
+  const uint16_t block_align = channels * (bits_per_sample / 8);
+  const uint32_t byte_rate = sample_rate * block_align;
+  const uint32_t riff_size = 36 + total_data_bytes;
+
+  auto put_u16 = [](uint8_t* p, uint16_t v) {
+    p[0] = static_cast<uint8_t>(v & 0xFF);
+    p[1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+  };
+  auto put_u32 = [](uint8_t* p, uint32_t v) {
+    p[0] = static_cast<uint8_t>(v & 0xFF);
+    p[1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+    p[2] = static_cast<uint8_t>((v >> 16) & 0xFF);
+    p[3] = static_cast<uint8_t>((v >> 24) & 0xFF);
+  };
+
+  memcpy(wav_header, "RIFF", 4);
+  put_u32(wav_header + 4, riff_size);
+  memcpy(wav_header + 8, "WAVE", 4);
+  memcpy(wav_header + 12, "fmt ", 4);
+  put_u32(wav_header + 16, 16);
+  put_u16(wav_header + 20, 1);  // PCM
+  put_u16(wav_header + 22, channels);
+  put_u32(wav_header + 24, sample_rate);
+  put_u32(wav_header + 28, byte_rate);
+  put_u16(wav_header + 32, block_align);
+  put_u16(wav_header + 34, bits_per_sample);
+  memcpy(wav_header + 36, "data", 4);
+  put_u32(wav_header + 40, total_data_bytes);
+
+  LARGE_INTEGER zero = {};
+  SetFilePointerEx(out_file, zero, nullptr, FILE_BEGIN);
+  WriteFile(out_file, wav_header, sizeof(wav_header), &written, nullptr);
+  CloseHandle(out_file);
+
+  return wav_path;
 }
 
 }  // namespace
@@ -138,11 +296,18 @@ void FlutterWindow::RegisterAuraMusicChannel() {
 
           if (wide_path != current_opened_path_ || mfp_player_ == nullptr) {
             ReleaseMediaPlayer();
+            std::wstring media_path = wide_path;
+            if (HasOggExtension(wide_path)) {
+              std::wstring decoded_wav = DecodeOggToTempWav(wide_path);
+              if (!decoded_wav.empty()) {
+                media_path = decoded_wav;
+              }
+            }
             // Create Windows Media Foundation player with hWnd = nullptr (audio-only mode
             // for .mp4 video/audio containers, zero video rendering overhead, async workqueue!)
             // fStartPlayback = TRUE automatically starts playback when async media load finishes.
             HRESULT hr = MFPCreateMediaPlayer(
-                wide_path.c_str(), TRUE, MFP_OPTION_NONE, nullptr, nullptr,
+                media_path.c_str(), TRUE, MFP_OPTION_NONE, nullptr, nullptr,
                 &mfp_player_);
             if (SUCCEEDED(hr) && mfp_player_ != nullptr) {
               current_opened_path_ = wide_path;

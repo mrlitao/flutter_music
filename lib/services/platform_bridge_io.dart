@@ -61,12 +61,17 @@ class PlatformAudioBridge {
           if (ok) {
             return (dur != null && dur > 500) ? dur : null;
           }
+          // Native runner handled the request and reported failure for this file;
+          // do not poison _useWinDaemon for subsequent tracks.
+          return null;
         }
-      } catch (_) {
-        // When running locally without C++ runner or if native channel fails, switch to Windows MF Daemon
+      } on MissingPluginException {
+        // When running locally without C++ runner, switch to Windows MF Daemon
         if (Platform.isWindows) {
           _useWinDaemon = true;
         }
+      } catch (_) {
+        return null;
       }
     }
 

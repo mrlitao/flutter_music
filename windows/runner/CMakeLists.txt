@@ -1,15 +1,20 @@
 cmake_minimum_required(VERSION 3.14)
-project(runner LANGUAGES CXX)
+project(runner LANGUAGES C CXX)
 
 add_executable(${BINARY_NAME} WIN32
   "flutter_window.cpp"
   "main.cpp"
+  "stb_vorbis.c"
   "utils.cpp"
   "win32_window.cpp"
   "${FLUTTER_MANAGED_DIR}/generated_plugin_registrant.cc"
   "Runner.rc"
   "runner.exe.manifest"
 )
+
+if(MSVC)
+  set_source_files_properties("stb_vorbis.c" PROPERTIES COMPILE_FLAGS "/W0")
+endif()
 
 apply_standard_settings(${BINARY_NAME})
 
