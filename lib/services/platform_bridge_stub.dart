@@ -32,7 +32,7 @@ class PlatformAudioBridge {
 
   Future<void> deleteSavedTrack(Track track) async {}
 
-  Future<List<Track>> scanDefaultDirectories() async => const [];
+  Future<List<Track>> scanDefaultDirectories({Set<String> skipPaths = const {}}) async => const [];
 
   Future<List<Track>> scanCustomDirectory(String directoryPath) async => const [];
 

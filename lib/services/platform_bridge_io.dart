@@ -216,6 +216,9 @@ class PlatformAudioBridge {
                 (item['importedTimestampMs'] as int?) ?? parsed.importedTimestampMs,
           ),
         );
+        if (i % 4 == 3) {
+          await Future<void>.delayed(Duration.zero);
+        }
       }
       return restored;
     } catch (_) {
@@ -260,17 +263,21 @@ class PlatformAudioBridge {
     return null;
   }
 
-  Future<List<Track>> scanDefaultDirectories() async {
+  Future<List<Track>> scanDefaultDirectories({Set<String> skipPaths = const {}}) async {
     final dirs = _getDefaultMusicDirectories();
     final allFound = <Track>[];
     for (final dir in dirs) {
-      final found = await scanCustomDirectory(dir, maxFiles: 100);
+      final found = await scanCustomDirectory(dir, maxFiles: 100, skipPaths: skipPaths);
       allFound.addAll(found);
     }
     return allFound;
   }
 
-  Future<List<Track>> scanCustomDirectory(String directoryPath, {int maxFiles = 250}) async {
+  Future<List<Track>> scanCustomDirectory(
+    String directoryPath, {
+    int maxFiles = 250,
+    Set<String> skipPaths = const {},
+  }) async {
     final results = <Track>[];
     final dir = Directory(directoryPath);
     if (!await dir.exists()) return results;
@@ -279,9 +286,14 @@ class PlatformAudioBridge {
     await _collectAudioFiles(dir, audioFiles, currentDepth: 0, maxDepth: 2, maxFiles: maxFiles);
 
     int seed = 0;
-    for (final file in audioFiles) {
+    for (int i = 0; i < audioFiles.length; i++) {
+      final file = audioFiles[i];
+      if (skipPaths.contains(file.path)) continue;
       final track = await _parseIoFile(file, seed++);
       results.add(track);
+      if (i % 4 == 3) {
+        await Future<void>.delayed(Duration.zero);
+      }
     }
     return results;
   }

@@ -473,7 +473,7 @@ class PlatformAudioBridge {
 
   Future<Uint8List?> loadWavBytesForFft(Track track) async => null;
 
-  Future<List<Track>> scanDefaultDirectories() async => const [];
+  Future<List<Track>> scanDefaultDirectories({Set<String> skipPaths = const {}}) async => const [];
 
   Future<List<Track>> scanCustomDirectory(String directoryPath) async {
     return pickFolderAndScan();

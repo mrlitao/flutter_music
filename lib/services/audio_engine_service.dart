@@ -322,7 +322,8 @@ class AudioEngineController extends ChangeNotifier {
 
     int addedCount = 0;
     try {
-      final found = await _bridge.scanDefaultDirectories();
+      final existingPaths = _tracks.map((t) => t.filePath).toSet();
+      final found = await _bridge.scanDefaultDirectories(skipPaths: existingPaths);
       addedCount = _mergeTracks(found);
       if (addedCount > 0) {
         _statusMessage = '已自动导入 $addedCount 首本机音乐（共 ${_tracks.length} 首）';

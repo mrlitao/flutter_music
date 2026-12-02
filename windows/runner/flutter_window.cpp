@@ -66,8 +66,8 @@ std::wstring DecodeOggToTempWav(const std::wstring& ogg_path) {
   DWORD temp_len = GetTempPathW(MAX_PATH, temp_dir);
   if (temp_len == 0 || temp_len >= MAX_PATH) return std::wstring();
 
-  wchar_t hex_buf[32] = {0};
-  swprintf_s(hex_buf, L"auramusic_ogg_%016llx.wav",
+  wchar_t hex_buf[64] = {0};
+  swprintf_s(hex_buf, _countof(hex_buf), L"auramusic_ogg_%016llx.wav",
              static_cast<unsigned long long>(Fnv1a64(ogg_path)));
   std::wstring wav_path = std::wstring(temp_dir) + hex_buf;
 
