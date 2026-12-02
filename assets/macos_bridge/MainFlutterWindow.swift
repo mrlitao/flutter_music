@@ -6,6 +6,8 @@ class MainFlutterWindow: NSWindow {
   private var avPlayer: AVPlayer?
   private var currentPath: String?
   private var auraChannel: FlutterMethodChannel?
+  private var endObserver: NSObjectProtocol?
+  private var isEnded: Bool = false
 
   override func awakeFromNib() {
     let flutterViewController = FlutterViewController()
@@ -19,6 +21,27 @@ class MainFlutterWindow: NSWindow {
     registerAuraMusicBridge(flutterViewController: flutterViewController)
 
     super.awakeFromNib()
+  }
+
+  deinit {
+    if let observer = endObserver {
+      NotificationCenter.default.removeObserver(observer)
+    }
+  }
+
+  private func observeItemEnd(_ item: AVPlayerItem) {
+    if let observer = endObserver {
+      NotificationCenter.default.removeObserver(observer)
+      endObserver = nil
+    }
+    isEnded = false
+    endObserver = NotificationCenter.default.addObserver(
+      forName: .AVPlayerItemDidPlayToEndTime,
+      object: item,
+      queue: .main
+    ) { [weak self] _ in
+      self?.isEnded = true
+    }
   }
 
   private func registerAuraMusicBridge(flutterViewController: FlutterViewController) {
@@ -45,16 +68,19 @@ class MainFlutterWindow: NSWindow {
         let url = URL(fileURLWithPath: path)
         if self.avPlayer == nil || self.currentPath != path {
           let item = AVPlayerItem(url: url)
+          self.observeItemEnd(item)
           self.avPlayer = AVPlayer(playerItem: item)
           self.currentPath = path
         }
 
         if let player = self.avPlayer {
+          self.isEnded = false
           player.volume = volume
           let targetTime = CMTime(value: CMTimeValue(posMs), timescale: 1000)
-          player.seek(to: targetTime)
-          player.play()
-          player.rate = speed
+          player.seek(to: targetTime, toleranceBefore: .zero, toleranceAfter: .zero) { _ in
+            player.play()
+            player.rate = speed
+          }
 
           var durationMs = 0
           if let dur = player.currentItem?.asset.duration, dur.isNumeric {
@@ -74,14 +100,20 @@ class MainFlutterWindow: NSWindow {
 
       case "stop":
         self.avPlayer?.pause()
+        if let observer = self.endObserver {
+          NotificationCenter.default.removeObserver(observer)
+          self.endObserver = nil
+        }
+        self.isEnded = false
         self.avPlayer = nil
         self.currentPath = nil
         result(nil)
 
       case "seek":
         let posMs = args?["positionMs"] as? Int ?? 0
+        self.isEnded = false
         let targetTime = CMTime(value: CMTimeValue(posMs), timescale: 1000)
-        self.avPlayer?.seek(to: targetTime)
+        self.avPlayer?.seek(to: targetTime, toleranceBefore: .zero, toleranceAfter: .zero)
         result(nil)
 
       case "setVolume":
@@ -107,9 +139,13 @@ class MainFlutterWindow: NSWindow {
               lenMs = Int(durSec * 1000.0)
             }
           }
-          result(["positionMs": posMs, "durationMs": lenMs])
+          result([
+            "positionMs": posMs,
+            "durationMs": lenMs,
+            "ended": self.isEnded ? 1 : 0,
+          ])
         } else {
-          result(["positionMs": -1, "durationMs": -1])
+          result(["positionMs": -1, "durationMs": -1, "ended": 0])
         }
 
       case "pickFolder":
@@ -133,7 +169,7 @@ class MainFlutterWindow: NSWindow {
           panel.canChooseFiles = true
           panel.allowsMultipleSelection = true
           panel.prompt = "导入音乐"
-          panel.allowedFileTypes = ["mp3", "mp4", "flac", "wav", "m4a", "aac", "ogg", "wma"]
+          panel.allowedFileTypes = ["mp3", "mp4", "flac", "wav", "m4a", "aac", "ogg", "opus", "wma"]
           if panel.runModal() == .OK {
             result(panel.urls.map { $0.path })
           } else {

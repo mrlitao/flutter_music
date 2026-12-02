@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 import 'package:flutter_music/main.dart';
@@ -6,6 +7,7 @@ import 'package:flutter_music/services/audio_engine_service.dart';
 import 'package:flutter_music/services/demo_wav_generator.dart';
 import 'package:flutter_music/services/lrc_parser.dart';
 import 'package:flutter_music/services/metadata_parser.dart';
+import 'package:flutter_music/services/pinyin_helper.dart';
 import 'package:flutter_music/services/spectrum_analyzer.dart';
 import 'package:flutter_music/widgets/fluid_wave_visualizer.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -52,6 +54,122 @@ void main() {
     expect(lines[0].text, '穿过城市夜色与全息毛玻璃微光');
     expect(lines[0].translation, 'Through city nightscapes and holographic frosted light');
     expect(lines[1].timestamp, const Duration(milliseconds: 4500));
+  });
+
+  test('LrcParser handles Enhanced LRC, UTF-16LE BOM, SRT, and plain unsynced lyrics', () {
+    // 1. Enhanced LRC with inline karaoke tags
+    const enhanced = '[00:05.00]<00:05.10>Hello <00:05.50>World';
+    final enhancedLines = LrcParser.parse(enhanced);
+    expect(enhancedLines.length, 1);
+    expect(enhancedLines.first.text, 'Hello World');
+
+    // 2. UTF-16LE with BOM
+    const rawLrc = '[00:02.00]极光流线';
+    final utf16Bytes = <int>[0xFF, 0xFE];
+    for (final unit in rawLrc.codeUnits) {
+      utf16Bytes.add(unit & 0xFF);
+      utf16Bytes.add((unit >> 8) & 0xFF);
+    }
+    final decodedLines = LrcParser.parseBytes(utf16Bytes);
+    expect(decodedLines.length, 1);
+    expect(decodedLines.first.text, '极光流线');
+
+    // 3. SRT subtitle lyrics
+    const srt = '''
+1
+00:00:03,500 --> 00:00:07,000
+第一句歌词
+''';
+    final srtLines = LrcParser.parse(srt);
+    expect(srtLines.length, 1);
+    expect(srtLines.first.timestamp, const Duration(milliseconds: 3500));
+    expect(srtLines.first.text, '第一句歌词');
+
+    // 4. Plain unsynced lyrics fallback
+    const plain = 'Line One\nLine Two\nLine Three';
+    final plainLines = LrcParser.parse(plain, fallbackDuration: const Duration(seconds: 30));
+    expect(plainLines.length, 3);
+    expect(plainLines[0].text, 'Line One');
+    expect(plainLines[1].timestamp, const Duration(seconds: 10));
+  });
+
+  test('AudioMetadataParser extracts embedded lyrics from MP3 (USLT), FLAC, MP4 (©lyr), and OGG', () {
+    // 1. MP3 ID3v2.3 with USLT frame (encoding=3 UTF-8, lang='eng', descriptor='', text)
+    final lrcPayload = utf8.encode('[00:01.00]MP3 内嵌歌词测试');
+    final usltBody = <int>[3, ...'eng'.codeUnits, 0, ...lrcPayload];
+    final frameSize = usltBody.length;
+    final tagSize = 10 + frameSize;
+    final mp3Bytes = Uint8List(10 + tagSize);
+    mp3Bytes.setRange(0, 3, 'ID3'.codeUnits);
+    mp3Bytes[3] = 3; // ID3v2.3
+    mp3Bytes[6] = (tagSize >> 21) & 0x7F;
+    mp3Bytes[7] = (tagSize >> 14) & 0x7F;
+    mp3Bytes[8] = (tagSize >> 7) & 0x7F;
+    mp3Bytes[9] = tagSize & 0x7F;
+    mp3Bytes.setRange(10, 14, 'USLT'.codeUnits);
+    ByteData.sublistView(mp3Bytes).setUint32(14, frameSize, Endian.big);
+    mp3Bytes.setRange(20, 20 + frameSize, usltBody);
+
+    final mp3Track = AudioMetadataParser.parseBytes(
+      id: 'mp3_test',
+      filePath: 'song.mp3',
+      fileName: 'song.mp3',
+      folderPath: 'Music',
+      fileSize: mp3Bytes.length,
+      headerBytes: mp3Bytes,
+    );
+    expect(mp3Track.lyrics.length, 1);
+    expect(mp3Track.lyrics.first.text, 'MP3 内嵌歌词测试');
+
+    // 2. MP4 with ilst ©lyr atom
+    final lyrText = utf8.encode('[00:02.00]M4A 内嵌歌词');
+    final dataBoxLen = 16 + lyrText.length;
+    final lyrAtomLen = 8 + dataBoxLen;
+    final ilstLen = 8 + lyrAtomLen;
+    final mp4Bytes = Uint8List(32 + ilstLen);
+    final mp4Bd = ByteData.sublistView(mp4Bytes);
+    mp4Bd.setUint32(0, 16, Endian.big);
+    mp4Bytes.setRange(4, 8, 'ftyp'.codeUnits);
+    mp4Bd.setUint32(16, ilstLen, Endian.big);
+    mp4Bytes.setRange(20, 24, 'ilst'.codeUnits);
+    mp4Bd.setUint32(24, lyrAtomLen, Endian.big);
+    mp4Bytes.setRange(28, 32, [0xA9, 0x6C, 0x79, 0x72]); // ©lyr
+    mp4Bd.setUint32(32, dataBoxLen, Endian.big);
+    mp4Bytes.setRange(36, 40, 'data'.codeUnits);
+    mp4Bytes.setRange(48, 48 + lyrText.length, lyrText);
+
+    final mp4Track = AudioMetadataParser.parseBytes(
+      id: 'm4a_test',
+      filePath: 'song.m4a',
+      fileName: 'song.m4a',
+      folderPath: 'Music',
+      fileSize: mp4Bytes.length,
+      headerBytes: mp4Bytes,
+    );
+    expect(mp4Track.lyrics.length, 1);
+    expect(mp4Track.lyrics.first.text, 'M4A 内嵌歌词');
+
+    // 3. OGG Vorbis comment with LYRICS=
+    final commentStr = utf8.encode('LYRICS=[00:03.00]OGG 内嵌歌词');
+    final oggBytes = Uint8List(64 + commentStr.length);
+    oggBytes.setRange(0, 4, 'OggS'.codeUnits);
+    oggBytes.setRange(16, 23, [0x03, 0x76, 0x6F, 0x72, 0x62, 0x69, 0x73]); // \x03vorbis
+    final oggBd = ByteData.sublistView(oggBytes);
+    oggBd.setUint32(23, 0, Endian.little); // vendorLen = 0
+    oggBd.setUint32(27, 1, Endian.little); // commentCount = 1
+    oggBd.setUint32(31, commentStr.length, Endian.little);
+    oggBytes.setRange(35, 35 + commentStr.length, commentStr);
+
+    final oggTrack = AudioMetadataParser.parseBytes(
+      id: 'ogg_test',
+      filePath: 'song.ogg',
+      fileName: 'song.ogg',
+      folderPath: 'Music',
+      fileSize: oggBytes.length,
+      headerBytes: oggBytes,
+    );
+    expect(oggTrack.lyrics.length, 1);
+    expect(oggTrack.lyrics.first.text, 'OGG 内嵌歌词');
   });
 
   test('AudioMetadataParser & LocalMusicScanner support .mp4 files and parse mvhd duration', () async {
@@ -138,6 +256,23 @@ void main() {
 
     // Removing the last remaining track stops playback
     await controller.removeFromPlaylist(controller.playlist.first.id);
+    expect(controller.playlist, isEmpty);
+    expect(controller.isPlaying, isFalse);
+
+    // playAll adds all tracks and immediately starts playing the first one
+    await controller.playAll(controller.allTracks);
+    expect(controller.playlist.length, controller.allTracks.length);
+    expect(controller.isPlaying, isTrue);
+
+    // reorderPlaylist swaps order cleanly
+    final oldFirstId = controller.playlist[0].id;
+    final oldSecondId = controller.playlist[1].id;
+    controller.reorderPlaylist(0, 1);
+    expect(controller.playlist[0].id, oldSecondId);
+    expect(controller.playlist[1].id, oldFirstId);
+
+    // clearPlaylist empties queue and stops playback
+    await controller.clearPlaylist();
     expect(controller.playlist, isEmpty);
     expect(controller.isPlaying, isFalse);
 
@@ -243,8 +378,36 @@ void main() {
     expect(find.text('资料库'), findsOneWidget);
     expect(find.text('我的'), findsOneWidget);
     expect(find.byKey(const ValueKey('az_anchor_bar')), findsOneWidget);
+    expect(find.byKey(const ValueKey('play_all_mobile_button')), findsOneWidget);
     final circularPlayerBtn = find.byKey(const ValueKey('raised_circular_player_tab_button'));
     expect(circularPlayerBtn, findsOneWidget);
+
+    // Tapping song title opens TrackDetailsDialog
+    final firstTitleFinder = find.byKey(ValueKey('track_title_${controller.filteredTracks.first.id}'));
+    await tester.tap(firstTitleFinder);
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(find.text('歌曲详细信息'), findsOneWidget);
+    expect(find.text('携带歌词'), findsOneWidget);
+    await tester.tap(find.byIcon(Icons.close_rounded).last);
+    await tester.pump(const Duration(milliseconds: 200));
+
+    // PinyinHelper maps Chinese titles to A-Z initials accurately
+    expect(PinyinHelper.getFirstLetter('晴天'), 'Q');
+    expect(PinyinHelper.getFirstLetter('极光流线'), 'J');
+    expect(PinyinHelper.getFirstLetter('琉璃雨滴'), 'L');
+    expect(PinyinHelper.getFirstLetter('周杰伦'), 'Z');
+
+    // Swiping right on mobile track item reveals '删除' button, tapping opens confirmation dialog
+    final firstSwipeItem = find.byKey(ValueKey('swipe_track_item_${controller.filteredTracks.first.id}'));
+    await tester.drag(firstSwipeItem, const Offset(80, 0));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(find.text('删除'), findsOneWidget);
+    await tester.tap(find.text('删除'));
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(find.text('确认删除歌曲'), findsOneWidget);
+    await tester.tap(find.text('取消'));
+    await tester.pump(const Duration(milliseconds: 200));
 
     expect(find.byType(FluidWaveRippleVisualizer), findsNothing);
 

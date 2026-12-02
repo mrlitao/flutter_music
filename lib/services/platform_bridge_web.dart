@@ -23,7 +23,14 @@ class PlatformAudioBridge {
     '.m4a',
     '.aac',
     '.ogg',
+    '.opus',
     '.wma',
+  };
+
+  static const Set<String> supportedLyricExtensions = {
+    '.lrc',
+    '.srt',
+    '.vtt',
   };
 
   static const String _dbName = 'AuraMusicDB';
@@ -377,11 +384,27 @@ class PlatformAudioBridge {
         final isFavorite = (rec['isFavorite'] as JSBoolean?)?.toDart ?? false;
         final audioBlob = rec['audioBlob'] as JSObject;
 
-        final sliceEnd = math.min(fileSize, 512 * 1024);
+        final sliceEnd = math.min(fileSize, 2 * 1024 * 1024);
         final headerBlob = audioBlob.callMethod<JSObject>('slice'.toJS, 0.toJS, sliceEnd.toJS);
         final buf = (await (headerBlob.callMethod<JSPromise>('arrayBuffer'.toJS)).toDart)
             as JSArrayBuffer;
-        final headerBytes = buf.toDart.asUint8List();
+        var headerBytes = buf.toDart.asUint8List();
+
+        final ext = p.extension(fileName).toLowerCase();
+        if ((ext == '.mp4' || ext == '.m4a') &&
+            fileSize > 2 * 1024 * 1024 &&
+            (!_containsAtom(headerBytes, 'mvhd') || !_containsAtom(headerBytes, 'ilst'))) {
+          final tailStart = math.max(sliceEnd, fileSize - 1024 * 1024);
+          final tailBlob =
+              audioBlob.callMethod<JSObject>('slice'.toJS, tailStart.toJS, fileSize.toJS);
+          final tailBuf = (await (tailBlob.callMethod<JSPromise>('arrayBuffer'.toJS)).toDart)
+              as JSArrayBuffer;
+          final tailBytes = tailBuf.toDart.asUint8List();
+          final combined = Uint8List(headerBytes.length + tailBytes.length);
+          combined.setRange(0, headerBytes.length, headerBytes);
+          combined.setRange(headerBytes.length, combined.length, tailBytes);
+          headerBytes = combined;
+        }
 
         List<LyricLine> companionLyrics = const [];
         final lrcJs = rec['lrcBytes'] as JSUint8Array?;
@@ -483,7 +506,8 @@ class PlatformAudioBridge {
         input['webkitdirectory'] = true.toJS;
         input['directory'] = true.toJS;
       } else {
-        input['accept'] = 'audio/*,video/mp4,.mp3,.mp4,.flac,.wav,.m4a,.aac,.ogg,.wma,.lrc'.toJS;
+        input['accept'] =
+            'audio/*,video/mp4,.mp3,.mp4,.flac,.wav,.m4a,.aac,.ogg,.opus,.wma,.lrc,.srt,.vtt'.toJS;
       }
 
       void cleanup() {
@@ -542,8 +566,12 @@ class PlatformAudioBridge {
         final file = filesList.callMethod<JSObject>('item'.toJS, i.toJS);
         final name = (file['name'] as JSString).toDart;
         final ext = p.extension(name).toLowerCase();
-        if (ext == '.lrc') {
-          lrcFileMap[p.basenameWithoutExtension(name).toLowerCase()] = file;
+        if (supportedLyricExtensions.contains(ext)) {
+          final base = p.basenameWithoutExtension(name).toLowerCase();
+          lrcFileMap[base] = file;
+          if (base.contains(' - ')) {
+            lrcFileMap[base.split(' - ').sublist(1).join(' - ').trim()] = file;
+          }
         } else if (supportedExtensions.contains(ext)) {
           audioFileObjects.add(file);
         }
@@ -563,16 +591,35 @@ class PlatformAudioBridge {
             ? relPath.split('/').first
             : '本机浏览器导入音乐';
 
-        final sliceEnd = math.min(size, 512 * 1024);
+        final sliceEnd = math.min(size, 2 * 1024 * 1024);
         final headerBlob = file.callMethod<JSObject>('slice'.toJS, 0.toJS, sliceEnd.toJS);
         final arrayBufPromise = headerBlob.callMethod<JSPromise>('arrayBuffer'.toJS);
         final arrayBuf = (await arrayBufPromise.toDart) as JSArrayBuffer;
-        final headerBytes = arrayBuf.toDart.asUint8List();
+        var headerBytes = arrayBuf.toDart.asUint8List();
+
+        final ext = p.extension(name).toLowerCase();
+        if ((ext == '.mp4' || ext == '.m4a') &&
+            size > 2 * 1024 * 1024 &&
+            (!_containsAtom(headerBytes, 'mvhd') || !_containsAtom(headerBytes, 'ilst'))) {
+          final tailStart = math.max(sliceEnd, size - 1024 * 1024);
+          final tailBlob = file.callMethod<JSObject>('slice'.toJS, tailStart.toJS, size.toJS);
+          final tailBuf = (await (tailBlob.callMethod<JSPromise>('arrayBuffer'.toJS)).toDart)
+              as JSArrayBuffer;
+          final tailBytes = tailBuf.toDart.asUint8List();
+          final combined = Uint8List(headerBytes.length + tailBytes.length);
+          combined.setRange(0, headerBytes.length, headerBytes);
+          combined.setRange(headerBytes.length, combined.length, tailBytes);
+          headerBytes = combined;
+        }
 
         List<LyricLine> companionLyrics = const [];
         Uint8List? lrcRawBytes;
         final baseKey = p.basenameWithoutExtension(name).toLowerCase();
-        final lrcFile = lrcFileMap[baseKey];
+        var lrcFile = lrcFileMap[baseKey];
+        if (lrcFile == null && baseKey.contains(' - ')) {
+          final strippedTitle = baseKey.split(' - ').sublist(1).join(' - ').trim();
+          lrcFile = lrcFileMap[strippedTitle];
+        }
         if (lrcFile != null) {
           final lrcBufPromise = lrcFile.callMethod<JSPromise>('arrayBuffer'.toJS);
           final lrcBuf = (await lrcBufPromise.toDart) as JSArrayBuffer;
@@ -612,6 +659,19 @@ class PlatformAudioBridge {
     } catch (_) {
       if (!completer.isCompleted) completer.complete(const []);
     }
+  }
+
+  static bool _containsAtom(Uint8List bytes, String atomName) {
+    final pat = atomName.codeUnits;
+    for (int i = 0; i + 4 < bytes.length; i++) {
+      if (bytes[i] == pat[0] &&
+          bytes[i + 1] == pat[1] &&
+          bytes[i + 2] == pat[2] &&
+          bytes[i + 3] == pat[3]) {
+        return true;
+      }
+    }
+    return false;
   }
 
   void dispose() {

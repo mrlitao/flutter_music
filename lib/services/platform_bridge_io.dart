@@ -22,6 +22,7 @@ class PlatformAudioBridge {
     '.m4a',
     '.aac',
     '.ogg',
+    '.opus',
     '.wma',
   };
 
@@ -159,6 +160,7 @@ class PlatformAudioBridge {
         return {
           'positionMs': (res['positionMs'] as int?) ?? -1,
           'durationMs': (res['durationMs'] as int?) ?? -1,
+          'ended': (res['ended'] as int?) ?? 0,
         };
       }
     } catch (_) {}
@@ -321,18 +323,18 @@ class PlatformAudioBridge {
     try {
       final stat = await file.stat();
       fileSize = stat.size;
-      final maxRead = math.min(fileSize, 512 * 1024);
+      // Read up to 2 MB so large embedded album covers don't truncate USLT/VORBIS_COMMENT lyrics
+      const int maxHeaderBytes = 2 * 1024 * 1024;
+      final maxRead = math.min(fileSize, maxHeaderBytes);
       if (maxRead > 16) {
         final raf = await file.open(mode: FileMode.read);
         try {
           headerBytes = await raf.read(maxRead);
-          // For .mp4 / .m4a files whose 'moov'/'mvhd' atom is placed at the end of the file,
-          // also read the trailing 256 KB if 'mvhd' wasn't found in the first 512 KB!
           final ext = p.extension(fileName).toLowerCase();
           if ((ext == '.mp4' || ext == '.m4a') &&
-              fileSize > 512 * 1024 &&
-              !_containsMvhd(headerBytes)) {
-            final tailSize = math.min(256 * 1024, fileSize - maxRead);
+              fileSize > maxHeaderBytes &&
+              (!_containsAtom(headerBytes, 'mvhd') || !_containsAtom(headerBytes, 'ilst'))) {
+            final tailSize = math.min(1024 * 1024, fileSize - maxRead);
             await raf.setPosition(fileSize - tailSize);
             final tailBytes = await raf.read(tailSize);
             final combined = Uint8List(headerBytes.length + tailBytes.length);
@@ -345,12 +347,7 @@ class PlatformAudioBridge {
         }
       }
 
-      final baseName = p.basenameWithoutExtension(filePath);
-      final lrcFile = File(p.join(folderPath, '$baseName.lrc'));
-      if (await lrcFile.exists()) {
-        final lrcBytes = await lrcFile.readAsBytes();
-        companionLyrics = LrcParser.parseBytes(lrcBytes);
-      }
+      companionLyrics = await _findCompanionLyrics(filePath, folderPath);
     } catch (_) {}
 
     return AudioMetadataParser.parseBytes(
@@ -365,12 +362,44 @@ class PlatformAudioBridge {
     );
   }
 
-  static bool _containsMvhd(Uint8List bytes) {
+  static Future<List<LyricLine>> _findCompanionLyrics(String filePath, String folderPath) async {
+    final baseName = p.basenameWithoutExtension(filePath);
+    final candidateNames = <String>[baseName];
+    if (baseName.contains(' - ')) {
+      candidateNames.add(baseName.split(' - ').sublist(1).join(' - ').trim());
+    }
+
+    final searchDirs = <String>[
+      folderPath,
+      p.join(folderPath, 'Lyrics'),
+      p.join(folderPath, 'lyrics'),
+      p.join(folderPath, 'lrc'),
+    ];
+    const lyricExts = ['.lrc', '.LRC', '.srt', '.vtt'];
+
+    for (final dir in searchDirs) {
+      for (final name in candidateNames) {
+        if (name.isEmpty) continue;
+        for (final ext in lyricExts) {
+          final candidate = File(p.join(dir, '$name$ext'));
+          if (await candidate.exists()) {
+            final bytes = await candidate.readAsBytes();
+            final parsed = LrcParser.parseBytes(bytes);
+            if (parsed.isNotEmpty) return parsed;
+          }
+        }
+      }
+    }
+    return const [];
+  }
+
+  static bool _containsAtom(Uint8List bytes, String atomName) {
+    final pat = atomName.codeUnits;
     for (int i = 0; i + 4 < bytes.length; i++) {
-      if (bytes[i] == 0x6D &&
-          bytes[i + 1] == 0x76 &&
-          bytes[i + 2] == 0x68 &&
-          bytes[i + 3] == 0x64) {
+      if (bytes[i] == pat[0] &&
+          bytes[i + 1] == pat[1] &&
+          bytes[i + 2] == pat[2] &&
+          bytes[i + 3] == pat[3]) {
         return true;
       }
     }

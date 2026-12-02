@@ -27,6 +27,20 @@ class _SynchronizedLyricsPanelState extends State<SynchronizedLyricsPanel> {
   static const double _itemExtent = 66.0;
 
   @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && widget.activeIndex > 0 && _scrollController.hasClients) {
+        final targetOffset = (widget.activeIndex * _itemExtent).clamp(
+          0.0,
+          _scrollController.position.maxScrollExtent,
+        );
+        _scrollController.jumpTo(targetOffset);
+      }
+    });
+  }
+
+  @override
   void didUpdateWidget(covariant SynchronizedLyricsPanel oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.activeIndex != widget.activeIndex && _scrollController.hasClients) {

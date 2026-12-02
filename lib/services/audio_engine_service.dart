@@ -29,6 +29,7 @@ class AudioEngineController extends ChangeNotifier {
   bool _isDisposed = false;
   bool _isSyncingPosition = false;
   int _lastNotifiedLyricIndex = 0;
+  DateTime _lastTrackSwitchAt = DateTime.fromMillisecondsSinceEpoch(0);
   Duration _position = Duration.zero;
   Duration _duration = const Duration(seconds: 24);
   double _volume = 0.82;
@@ -269,10 +270,22 @@ class AudioEngineController extends ChangeNotifier {
 
   Future<void> _syncNativePosition() async {
     if (!_isPlaying || _isSyncingPosition || _isDisposed) return;
+    // Ignore stale position snapshots right after a track switch/restart while async seek(0) settles
+    if (DateTime.now().difference(_lastTrackSwitchAt).inMilliseconds < 700) return;
+
     _isSyncingPosition = true;
     try {
       final res = await _bridge.getPositionAndDuration();
       if (res != null && !_isDisposed) {
+        // Check again in case track switched during await
+        if (DateTime.now().difference(_lastTrackSwitchAt).inMilliseconds < 700) return;
+
+        final ended = res['ended'] == 1;
+        if (ended) {
+          _handleTrackCompleted();
+          return;
+        }
+
         final posMs = res['positionMs'];
         final lenMs = res['durationMs'];
         if (lenMs != null && lenMs > 1000 && (lenMs - _duration.inMilliseconds).abs() > 500) {
@@ -508,6 +521,41 @@ class AudioEngineController extends ChangeNotifier {
     }
   }
 
+  /// Adds all [tracks] to the active playback playlist and immediately starts playing the first one.
+  Future<void> playAll(List<Track> tracks) async {
+    if (tracks.isEmpty) return;
+    final existingIds = _playlist.map((t) => t.id).toSet();
+    for (final t in tracks) {
+      if (!existingIds.contains(t.id)) {
+        _playlist.add(t);
+        existingIds.add(t.id);
+      }
+    }
+    await selectTrack(tracks.first, autoPlay: true);
+  }
+
+  /// Clears all tracks from the active playback playlist and stops playback.
+  Future<void> clearPlaylist() async {
+    if (_playlist.isEmpty && !_isPlaying) return;
+    _playlist.clear();
+    await _bridge.stop();
+    _isPlaying = false;
+    _position = Duration.zero;
+    positionNotifier.value = Duration.zero;
+    _lastNotifiedLyricIndex = 0;
+    _statusMessage = '已清空正在播放列表';
+    notifyListeners();
+  }
+
+  /// Reorders a track inside the active playback playlist (expects adjusted `newIndex` from `onReorderItem`).
+  void reorderPlaylist(int oldIndex, int newIndex) {
+    if (oldIndex < 0 || oldIndex >= _playlist.length) return;
+    if (newIndex < 0 || newIndex >= _playlist.length || oldIndex == newIndex) return;
+    final item = _playlist.removeAt(oldIndex);
+    _playlist.insert(newIndex, item);
+    notifyListeners();
+  }
+
   Future<void> selectTrack(Track track, {bool autoPlay = true}) async {
     if (autoPlay && !_playlist.any((t) => t.id == track.id)) {
       _playlist.add(track);
@@ -521,6 +569,7 @@ class AudioEngineController extends ChangeNotifier {
   Future<void> selectTrackAtIndex(int index, {bool autoPlay = true}) async {
     if (_tracks.isEmpty) return;
     _currentIndex = index.clamp(0, _tracks.length - 1);
+    _lastTrackSwitchAt = DateTime.now();
     _position = Duration.zero;
     positionNotifier.value = Duration.zero;
     _lastNotifiedLyricIndex = 0;
@@ -550,6 +599,7 @@ class AudioEngineController extends ChangeNotifier {
 
   Future<void> play() async {
     final track = currentTrack;
+    _lastTrackSwitchAt = DateTime.now();
     _isPlaying = true;
     await _prepareFftForTrack(track);
 
